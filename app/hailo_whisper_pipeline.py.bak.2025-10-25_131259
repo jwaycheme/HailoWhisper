@@ -1,0 +1,161 @@
+import threading
+import queue
+import numpy as np
+from hailo_platform import HEF, VDevice, FormatType
+from app.whisper_hef_registry import HEF_REGISTRY
+from transformers import AutoTokenizer
+
+
+def apply_repetition_penalty(logits, generated_tokens, penalty=1.5):
+    """Apply repetition penalty to logits for already generated tokens."""
+    for token_id in set(generated_tokens):
+        logits[token_id] /= penalty
+    return logits
+
+
+class HailoWhisperPipeline:
+    def __init__(self, encoder_model_path: str, decoder_model_path: str, variant="tiny", host="arm64",
+                 multi_process_service=False):
+        """
+        Initialize the Hailo Whisper pipeline.
+
+        :param encoder_model_path: Path to the encoder model HEF file.
+        :param decoder_model_path: Path to the decoder model HEF file.
+        :param variant: Whisper model variant (tiny, base, etc.).
+        :param host: Target host architecture.
+        :param multi_process_service: Whether to use multi-process service.
+        """
+        self.encoder_model_path = encoder_model_path
+        self.decoder_model_path = decoder_model_path
+        self.variant = variant
+        self.timeout_ms = 10000
+        self.results_queue = queue.Queue()
+        self.data_queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._inference_loop, daemon=True)
+
+        # Load decoder tokenization assets
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            f"app/tokenizer/{self.variant}", use_fast=False
+        )
+        self.token_embedding_weight = np.load(
+            f"app/decoder_assets/{self.variant}/decoder_tokenization/token_embedding_weight_{self.variant}.npy"
+        )
+        self.onnx_add_input = np.load(
+            f"app/decoder_assets/{self.variant}/decoder_tokenization/onnx_add_input_{self.variant}.npy"
+        )
+
+        self.decoding_sequence_length = 448
+        self.thread.start()
+
+    def _tokenization(self, decoder_input_ids):
+        """
+        Convert decoder input IDs to embedding vectors using preloaded weights.
+        """
+        return self.token_embedding_weight[decoder_input_ids]
+
+    def _inference_loop(self):
+        """
+        Background thread for handling encoder-decoder inference.
+        """
+        try:
+            
+            with VDevice() as vdevice:
+                print("✅ VDevice opened successfully")
+
+                # Encoder setup
+                encoder_hef = HEF(self.encoder_model_path)
+                print("✅ Encoder HEF loaded:", self.encoder_model_path)
+                encoder_model_name = encoder_hef.get_network_group_names()[0]
+                encoder_infer_model = vdevice.create_infer_model(self.encoder_model_path)
+                encoder_infer_model.input(f"{encoder_model_name}/input_layer1").set_format_type(FormatType.FLOAT32)
+                encoder_infer_model.output(f"{encoder_model_name}/normalization13").set_format_type(FormatType.FLOAT32)
+
+                with encoder_infer_model.configure() as encoder_configured_infer_model:
+                    encoder_bindings = encoder_configured_infer_model.create_bindings()
+
+                    # Decoder setup
+                    print("✅ Decoder HEF loaded:", self.decoder_model_path)
+                    decoder_hef = HEF(self.decoder_model_path)
+                    decoder_model_name = decoder_hef.get_network_group_names()[0]
+                    decoder_infer_model = vdevice.create_infer_model(self.decoder_model_path)
+                    decoder_infer_model.input(f"{decoder_model_name}/input_layer1").set_format_type(FormatType.FLOAT32)
+                    decoder_infer_model.input(f"{decoder_model_name}/input_layer2").set_format_type(FormatType.FLOAT32)
+                    for output_name in decoder_infer_model.get_sorted_output_names():
+                        decoder_infer_model.output(output_name).set_format_type(FormatType.FLOAT32)
+
+                    with decoder_infer_model.configure() as decoder_configured_infer_model:
+                        decoder_bindings = decoder_configured_infer_model.create_bindings()
+
+                        while not self.stop_event.is_set():
+                            try:
+                                mel = self.data_queue.get(timeout=1)
+                                encoder_bindings.input(f"{encoder_model_name}/input_layer1").set_buffer(mel)
+
+                                # Run encoder
+                                encoder_configured_infer_model.run([encoder_bindings], self.timeout_ms)
+                                encoded_features = encoder_bindings.output(
+                                    f"{encoder_model_name}/normalization13"
+                                ).get_buffer()
+
+                                # Prepare decoder input
+                                decoder_input_ids = np.zeros(
+                                    (1, self.decoding_sequence_length), dtype=np.int64
+                                )
+                                decoder_input_ids[0][0] = self.tokenizer.bos_token_id
+                                generated_tokens = [self.tokenizer.bos_token_id]
+
+                                # Run autoregressive decoding
+                                for i in range(self.decoding_sequence_length - 1):
+                                    tokenized_ids = self._tokenization(decoder_input_ids)
+                                    decoder_bindings.input(f"{decoder_model_name}/input_layer1").set_buffer(encoded_features)
+                                    decoder_bindings.input(f"{decoder_model_name}/input_layer2").set_buffer(tokenized_ids)
+
+                                    for name in decoder_infer_model.get_sorted_output_names():
+                                        decoder_bindings.output(name).set_buffer(
+                                            np.zeros(decoder_infer_model.output(name).shape, dtype=np.float32)
+                                        )
+
+                                    decoder_configured_infer_model.run([decoder_bindings], self.timeout_ms)
+                                    print("✅ Decoder run finished, outputs ready")
+
+                                    decoder_outputs = np.concatenate(
+                                        [decoder_bindings.output(name).get_buffer()
+                                         for name in decoder_infer_model.get_sorted_output_names()],
+                                        axis=2
+                                    )
+
+                                    logits = apply_repetition_penalty(
+                                        decoder_outputs[:, i], generated_tokens, penalty=1.5
+                                    )
+                                    next_token = np.argmax(logits)
+
+                                    generated_tokens.append(next_token)
+                                    decoder_input_ids[0][i + 1] = np.array([[next_token]], dtype=np.int64)
+
+                                    if next_token == self.tokenizer.eos_token_id:
+                                        break
+
+                                # Convert token IDs to text
+                                transcription = self.tokenizer.decode(
+                                    generated_tokens, skip_special_tokens=True
+                                )
+                                print("✅ Transcription ready:", transcription[:80])
+                                self.results_queue.put(transcription)
+
+                            except queue.Empty:
+                                pass  # no new data, loop again
+        except Exception as e:
+            print(f"[HAILO_PIPELINE] FATAL in inference loop: {e}", flush=True)
+
+    def send_data(self, data):
+        """
+        Send new data to the queue.
+        """
+        self.data_queue.put(data)
+
+    def get_transcription(self):
+        """
+        Retrieve a transcription from the results queue.
+        """
+        return self.results_queue.get()

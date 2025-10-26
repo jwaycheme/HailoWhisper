@@ -1,0 +1,5 @@
+[2025-10-25 15:14:19.196] [12690] [HailoRT] [error] [file_utils.cpp:40] [read_binary_file] CHECK failed - Error opening file app/hefs/h8/base/base-whisper-decoder-fixed-sequence-matmul-split.hef
+[2025-10-25 15:14:19.196] [12690] [HailoRT] [error] [hef.cpp:525] [parse_hef_file] CHECK_SUCCESS failed with status=HAILO_OPEN_FILE_FAILURE(13)
+[2025-10-25 15:14:19.196] [12690] [HailoRT] [error] [hef.cpp:1002] [Impl] Failed parsing HEF file
+[2025-10-25 15:14:19.196] [12690] [HailoRT] [error] [hef.cpp:314] [create] Failed creating HEF
+[2025-10-25 15:14:19.196] [12690] [HailoRT] [error] [hef.cpp:170] [create] CHECK_SUCCESS failed with status=HAILO_OPEN_FILE_FAILURE(13)
